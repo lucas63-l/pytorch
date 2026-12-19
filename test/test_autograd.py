@@ -13423,6 +13423,20 @@ class TestAutogradDeviceType(TestCase):
             self.assertEqual(tangent.dtype, dtype)
             self.assertEqual(tangent, expected, atol=0, rtol=0)
 
+    @dtypes(torch.float64)
+    def test_ldexp_integer_exponent_gradients(self, device, dtype):
+        # Both products are 1, but the scale alone overflows or underflows in FP32.
+        e = torch.tensor([128, -150], device=device, dtype=torch.int32)
+        seed = torch.tensor([2.0**-128, 2.0**150], device=device, dtype=dtype)
+        x = seed.clone().requires_grad_()
+        with set_default_dtype(torch.float32), fwAD.dual_level():
+            dual = fwAD.make_dual(x, seed)
+            y, tangent = fwAD.unpack_dual(torch.ldexp(dual, e))
+            (grad,) = torch.autograd.grad(y, x, seed)
+        expected = torch.ones_like(seed)
+        self.assertEqual(grad, expected, atol=0, rtol=0)
+        self.assertEqual(tangent, expected, atol=0, rtol=0)
+
     @dtypes(torch.float16)
     def test_frexp_fp16_no_intermediate_overflow(self, device, dtype):
         # Under default_dtype=float16, exp2(16) overflows fp16 (max 65504);

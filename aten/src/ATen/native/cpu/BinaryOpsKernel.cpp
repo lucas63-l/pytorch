@@ -1,7 +1,10 @@
 #define TORCH_ASSERT_NO_OPERATORS
 #include <ATen/native/BinaryOps.h>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <type_traits>
 
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
@@ -15,6 +18,7 @@
 #include <ATen/native/cpu/Loops.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/TypeSafeSignMath.h>
+#include <c10/util/bit_cast.h>
 #include <c10/util/generic_math.h>
 
 namespace at::native {
@@ -1440,9 +1444,45 @@ void shifted_chebyshev_polynomial_w_kernel(TensorIteratorBase& iterator) {
       });
 } // shifted_chebyshev_polynomial_w_kernel(TensorIteratorBase& iterator)
 
+template <typename T>
+inline T scale_by_power_of_two(T x, int n) {
+  using F = at::opmath_type<T>;
+  using U = std::conditional_t<sizeof(F) == 4, uint32_t, uint64_t>;
+  constexpr int hi = std::numeric_limits<F>::max_exponent - 1;
+  auto power = [](int shift) {
+    constexpr int fraction_bits = std::numeric_limits<F>::digits - 1;
+    return c10::bit_cast<F>(static_cast<U>(shift + hi) << fraction_bits);
+  };
+  // Three normal powers cover every shift that can produce a finite
+  // nonzero result. Apply the smallest shift first to avoid rounding
+  // twice when the result is subnormal.
+  const int a = std::clamp(n, 1 - hi, hi);
+  const int b = std::clamp(n - a, 1 - hi, hi);
+  const int c = std::clamp(n - a - b, 1 - hi, hi);
+  return static_cast<T>(((static_cast<F>(x) * power(c)) * power(b)) * power(a));
+}
+
 void ldexp_kernel(TensorIteratorBase& iter) {
   AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16, iter.input_dtype(0), "ldexp_cpu", [&] {
     using float_t = scalar_t;
+    if (iter.input_dtype(1) == kInt) {
+      // Constant strides let the compiler vectorize mixed input dtypes.
+      iter.for_each([](char** data, const int64_t* strides, int64_t n) {
+        constexpr int64_t size = sizeof(float_t);
+        constexpr int64_t dense[] = {size, size, sizeof(int32_t)};
+        constexpr int64_t scalar[] = {size, 0, sizeof(int32_t)};
+        auto scale = [](float_t x, int32_t e) { return scale_by_power_of_two(x, e); };
+        if (std::equal(strides, strides + 3, dense)) {
+          basic_loop(data, dense, 0, n, scale);
+        } else if (std::equal(strides, strides + 3, scalar)) {
+          basic_loop(data, scalar, 0, n, scale);
+        } else {
+          basic_loop(data, strides, 0, n, scale);
+        }
+      });
+      iter.cast_outputs();
+      return;
+    }
     AT_DISPATCH_INTEGRAL_TYPES(iter.input_dtype(1), "ldexp_cpu_exp", [&] {
       using int_t = scalar_t;
       cpu_kernel(iter, [](float_t x, int_t exp) -> float_t {

@@ -5085,6 +5085,32 @@ class TestChebyshevNanPropagationDevice(TestCase):
                 self.assertTrue(actual[0, 1].isnan().item())
 
 
+class TestLdexpCPU(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    def test_ldexp_int32_subnormal_rounding(self, device):
+        # The exact results in units of the smallest subnormal are x / 32.
+        # In particular, 17/32 rounds up, while the tie at 16/32 rounds down.
+        x = torch.tensor([15, 16, 17, 48, 80, -17], dtype=torch.float64, device=device)
+        exponents = torch.full_like(x, -2048, dtype=torch.int32)
+        expected = x.new_tensor([0, 0, 1, 2, 2, -1]) * 2.0**-1074
+        self.assertEqual(torch.ldexp(x * 2.0**969, exponents), expected, atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    def test_ldexp_int32_extremes(self, device, dtype):
+        limits = torch.iinfo(torch.int32)
+        e = torch.tensor(
+            [limits.min, -1, 1, limits.max], dtype=torch.int32, device=device
+        )
+        x = torch.full((1,), -1.0, device=device, dtype=dtype).expand_as(e)
+        expected = x.new_tensor([-0.0, -0.5, -2.0, -torch.inf])
+        out = torch.empty(8, device=device, dtype=dtype)[::2]
+        self.assertEqual(torch.ldexp(x, e), expected, atol=0, rtol=0)
+        torch.ldexp(x, e, out=out)
+        self.assertEqual(out, expected, atol=0, rtol=0)
+        self.assertTrue(out[0].signbit())
+
+
 class TestBinaryUfuncsCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -5365,6 +5391,7 @@ instantiate_device_type_tests(
     TestChebyshevNanPropagationDevice, globals(), allow_xpu=True
 )
 instantiate_device_type_tests(TestBinaryUfuncsDevice, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestLdexpCPU, globals(), only_for="cpu")
 instantiate_device_type_tests(TestBinaryUfuncsCUDA, globals(), only_for="cuda")
 
 if __name__ == "__main__":
